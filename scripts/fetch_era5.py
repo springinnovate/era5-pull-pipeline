@@ -1,9 +1,8 @@
-"""Download global daily ERA5 temperature means and precipitation totals from CDS.
+"""Download ERA5 daily statistics or publish a global temperature and precipitation archive.
 
-Select inclusive UTC dates with --start-date and --end-date. Each monthly
-request returns daily NetCDF data in a ZIP archive, using hourly input samples
-on the global 0.25-degree grid. CDS credentials stay in its normal external
-configuration. See the README for installation and usage.
+Select inclusive UTC dates with --start-date and --end-date. Use --archive to
+publish all seven daily fields from hourly samples on the global 0.25-degree
+grid. Download-only mode retrieves temperature means and precipitation totals.
 """
 
 from __future__ import annotations
@@ -14,6 +13,7 @@ from collections.abc import Iterator, Sequence
 from datetime import date, timedelta
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 
 
@@ -46,10 +46,9 @@ def iter_month_ranges(start: date, end: date) -> Iterator[tuple[date, date]]:
 def main(argv: Sequence[str] | None = None) -> int:
     """Download or preview monthly requests for daily ERA5 temperature and precipitation.
 
-    Existing ZIP files are treated as completed and skipped. Downloads use a
-    temporary file beside the destination and replace it only after success;
-    failed or interrupted temporary files are removed. Dry runs print JSON
-    requests without loading credentials, contacting CDS, or writing files.
+    With --archive, resume by published variable and day. Without it, skip
+    completed downloads. Dry runs print all selected requests without loading
+    credentials, contacting CDS, or writing files.
 
     Args:
         argv: Command-line arguments, or None to use process arguments.
@@ -70,7 +69,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--output-dir", type=Path,
-        help="Directory for ZIP archives (default: era5_daily_<selected dates>).",
+        help="Retain downloaded responses here, including when publishing an archive.",
+    )
+    parser.add_argument(
+        "--archive", type=Path,
+        help="Publish seven daily weather variables to a separate, resumable COG archive.",
     )
     parser.add_argument(
         "--dry-run", action="store_true",
@@ -82,12 +85,51 @@ def main(argv: Sequence[str] | None = None) -> int:
     if end < start:
         parser.error("--end-date must be on or after --start-date.")
     selection = str(start) if start == end else f"{start}_to_{end}"
-    output_dir: Path = args.output_dir or Path(f"era5_daily_{selection}")
+    if args.archive is not None:
+        from era5_pull_pipeline.catalog import archive_session
+
+        if end == date.max:
+            parser.error("Daily observations require the following UTC midnight.")
+        output_dir = args.output_dir or args.archive / "staging" / "cds"
+        if not args.dry_run:
+            with archive_session(args.archive, resolution="cds_daily") as db:
+                _fetch_days(start, end, output_dir, False, args.archive, db, args.output_dir is None)
+            return 0
+    else:
+        output_dir = args.output_dir or Path(f"era5_daily_{selection}")
+    _fetch_days(start, end, output_dir, args.dry_run, args.archive)
+    return 0
+
+
+def _fetch_days(
+    start: date, end: date, output_dir: Path, dry_run: bool, archive: Path | None,
+    db: sqlite3.Connection | None = None, temporary_downloads: bool = False,
+) -> None:
+    """Retrieve one month and field at a time and resume unfinished COG publication.
+
+    Args:
+        start: First included UTC day.
+        end: Last included UTC day.
+        output_dir: Directory for completed and in-progress CDS responses.
+        dry_run: Print selections without contacting the provider.
+        archive: Destination for daily COGs, or None for downloads only.
+        db: Archive writer session during publication.
+        temporary_downloads: Discard staged responses only after durable publication.
+
+    Raises:
+        SystemExit: The optional CDS client is missing.
+        Exception: Download, decoding or archive publication fails.
+    """
+    products = PRODUCTS
+    if archive is not None:
+        from era5_pull_pipeline.cds_daily import DAILY_FIELDS, missing_daily_dates, publish_cds_days
+
+        products = tuple(DAILY_FIELDS)
     client = None
 
     for first, last in iter_month_ranges(start, end):
         dates = str(first) if first == last else f"{first}_to_{last}"
-        for variable, statistic in PRODUCTS:
+        for variable, statistic in products:
             request: dict[str, str | list[str]] = {
                 "product_type": "reanalysis",
                 "variable": [variable],
@@ -99,35 +141,44 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "frequency": "1_hourly",
             }
             target = output_dir / f"era5_global_{dates}_{variable}_{statistic}.zip"
-            if args.dry_run:
+            if dry_run:
                 print(json.dumps({"dataset": DATASET, "request": request, "output": str(target)}))
                 continue
+            if db is not None:
+                product = DAILY_FIELDS[variable, statistic]
+                missing = missing_daily_dates(db, product, first, last)
+                if not missing:
+                    continue
             if target.is_file():
                 print(f"Skipped existing: {target}", flush=True)
-                continue
-            if client is None:
+            else:
+                if client is None:
+                    try:
+                        import cdsapi
+                    except ModuleNotFoundError as exc:
+                        if exc.name != "cdsapi":
+                            raise
+                        raise SystemExit(
+                            'Install the client first: python -m pip install "cdsapi>=0.7.7"'
+                        ) from exc
+                    client = cdsapi.Client(progress=False, quiet=True) if archive else cdsapi.Client()
+                output_dir.mkdir(parents=True, exist_ok=True)
+                print(f"Downloading {variable}: {statistic} for {dates} (UTC)", flush=True)
+                with tempfile.NamedTemporaryFile(
+                    dir=output_dir, prefix=f"{target.name}.", suffix=".part", delete=False,
+                ) as temporary:
+                    temporary_path = Path(temporary.name)
                 try:
-                    import cdsapi
-                except ModuleNotFoundError as exc:
-                    if exc.name != "cdsapi":
-                        raise
-                    raise SystemExit(
-                        'Install the client first: python -m pip install "cdsapi>=0.7.7"'
-                    ) from exc
-                client = cdsapi.Client()
-            output_dir.mkdir(parents=True, exist_ok=True)
-            print(f"Downloading {variable}: {statistic} for {dates} (UTC)", flush=True)
-            with tempfile.NamedTemporaryFile(
-                dir=output_dir, prefix=f"{target.name}.", suffix=".part", delete=False,
-            ) as temporary:
-                temporary_path = Path(temporary.name)
-            try:
-                client.retrieve(DATASET, request).download(str(temporary_path))
-                temporary_path.replace(target)
-            finally:
-                temporary_path.unlink(missing_ok=True)
-            print(f"Saved: {target}", flush=True)
-    return 0
+                    client.retrieve(DATASET, request).download(str(temporary_path))
+                    temporary_path.replace(target)
+                finally:
+                    temporary_path.unlink(missing_ok=True)
+                print(f"Saved: {target}", flush=True)
+            if db is not None and archive is not None:
+                publish_cds_days(db, archive, target, DATASET, request, product, first, last, missing)
+                print(f"Published {len(missing)} days of {product.name} for {dates}", flush=True)
+                if temporary_downloads:
+                    target.unlink()
 
 
 if __name__ == "__main__":

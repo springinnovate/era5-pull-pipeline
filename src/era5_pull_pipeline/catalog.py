@@ -34,7 +34,7 @@ LOGGER = logging.getLogger(__name__)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS archive_config (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    resolution TEXT NOT NULL CHECK (resolution IN ('hourly', 'daily'))
+    resolution TEXT NOT NULL CHECK (resolution IN ('hourly', 'daily', 'cds_daily'))
 );
 CREATE TABLE IF NOT EXISTS staging_config (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -123,6 +123,8 @@ SELECT c.variable, c.valid_time, c.path,
        c.reference_time, c.interval_start, c.interval_end,
        CASE c.step_type WHEN 'instant' THEN 'instant'
                         WHEN 'avg' THEN 'mean'
+                        WHEN 'min' THEN 'minimum'
+                        WHEN 'max' THEN 'maximum'
                         WHEN 'accum' THEN 'accumulation' END AS temporal_type,
        c.start_step, c.end_step, c.step_units,
        c.source_file_id, c.source_variable, f.object_key, f.etag, f.last_modified, f.retrieved_at
@@ -143,6 +145,15 @@ source:
 
 DAILY_DATASET_YAML = """id: era5-ncar-daily
 title: ERA5 daily weather
+source:
+  format: temporal_cog
+  catalog: catalog.sqlite
+"""
+
+CDS_DAILY_DATASET_YAML = """id: era5-daily
+title: ERA5 daily temperature and precipitation
+description: Global daily minimum, mean and maximum 2 m air temperature and hourly precipitation rate, plus daily precipitation totals. Copernicus ERA5 reanalysis, 0.25° grid, UTC days. DOI 10.24381/cds.4991cf48.
+time_labels: calendar_day
 source:
   format: temporal_cog
   catalog: catalog.sqlite
@@ -344,7 +355,7 @@ def _discard_unpublished_local_cogs(db: sqlite3.Connection, archive: Path, local
 @contextmanager
 def archive_session(
     archive: Path, *, staging_dir: Path | None = None,
-    resolution: Literal["hourly", "daily"] | None = "hourly",
+    resolution: Literal["hourly", "daily", "cds_daily"] | None = "hourly",
 ) -> Iterator[sqlite3.Connection]:
     """Open the catalog with one writer and finish interrupted publications.
 
@@ -354,7 +365,7 @@ def archive_session(
     Args:
         archive: Archive directory to create or extend.
         staging_dir: Optional local directory to remember for new temporary files.
-        resolution: Observation frequency for this archive. Hourly and daily
+        resolution: Archive kind. NCAR hourly, NCAR daily and CDS daily
             observations use separate catalogs and dataset identities. None
             detects an existing archive's frequency for metadata maintenance.
 
@@ -416,7 +427,8 @@ def archive_session(
             descriptor = archive / "dataset.yaml"
             if not descriptor.exists():
                 staged_descriptor = archive / ".dataset.yaml.tmp"
-                staged_descriptor.write_text(DAILY_DATASET_YAML if existing_resolution == "daily" else DATASET_YAML, encoding="utf-8")
+                descriptions = {"hourly": DATASET_YAML, "daily": DAILY_DATASET_YAML, "cds_daily": CDS_DAILY_DATASET_YAML}
+                staged_descriptor.write_text(descriptions[existing_resolution], encoding="utf-8")
                 os.replace(staged_descriptor, descriptor)
             yield db
 

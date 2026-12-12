@@ -59,7 +59,10 @@ def write_observation_cog(
     )
     floating = np.issubdtype(values.dtype, np.floating)
     nodata = np.nan if floating else None
-    temporal_type = {"instant": "instant", "avg": "mean", "accum": "accumulation"}[field["step_type"]]
+    temporal_type = {
+        "instant": "instant", "avg": "mean", "accum": "accumulation",
+        "min": "minimum", "max": "maximum",
+    }[field["step_type"]]
     tags = {
         "AREA_OR_POINT": "Point",
         "variable": field["variable"],
