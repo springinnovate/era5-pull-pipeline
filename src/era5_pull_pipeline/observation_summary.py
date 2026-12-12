@@ -77,7 +77,10 @@ WHERE (SELECT enabled FROM observation_summary_state WHERE id=1)=1
 """
 
 _GROUP_FIELDS = ("band", "dtype", "nodata", "temporal_type", "crs", "transform", "height", "width")
-_TEMPORAL_TYPES = {"instant": "instant", "avg": "mean", "accum": "accumulation"}
+_TEMPORAL_TYPES = {
+    "instant": "instant", "avg": "mean", "accum": "accumulation",
+    "min": "minimum", "max": "maximum",
+}
 
 
 def initialize_observation_summary(db: sqlite3.Connection) -> None:

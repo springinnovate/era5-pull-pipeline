@@ -97,9 +97,18 @@ def test_publication_exposes_generic_observation_metadata(tmp_path: Path) -> Non
         np.testing.assert_array_equal(raster.read(1), 280)
 
 
-@pytest.mark.parametrize(("step_type", "temporal_type"), [("avg", "mean"), ("accum", "accumulation")])
+@pytest.mark.parametrize(
+    ("step_type", "temporal_type"),
+    [("avg", "mean"), ("accum", "accumulation"), ("min", "minimum"), ("max", "maximum")],
+)
 def test_interval_semantics_are_explicit(tmp_path: Path, step_type: str, temporal_type: str) -> None:
-    """Describe mean and accumulated observations without interpreting filenames."""
+    """Describe interval means, totals and extrema without interpreting filenames.
+
+    Args:
+        tmp_path: Temporary observation archive.
+        step_type: Producer operation stored in the catalog.
+        temporal_type: Expected public interval statistic.
+    """
     with catalog.archive_session(tmp_path) as db:
         publication, _, _, report = _stage(db, tmp_path, variable="precipitation", step_type=step_type)
         catalog.publish_observation(db, tmp_path, publication, report)

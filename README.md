@@ -264,16 +264,24 @@ python -m era5_pull_pipeline ingest-ncar --archive downloads/local-ncar --year 2
 
 ## Standalone CDS daily downloads
 
-[scripts/fetch_era5.py](scripts/fetch_era5.py) downloads global daily temperature means and precipitation totals as NetCDF ZIP archives from the [CDS daily-statistics service](https://cds.climate.copernicus.eu/datasets/derived-era5-single-levels-daily-statistics). Configure credentials through [cdsapi's normal setup](https://cds.climate.copernicus.eu/how-to-api) and accept the dataset terms before downloading. Install its optional client separately:
+[scripts/fetch_era5.py](scripts/fetch_era5.py) downloads global daily temperature means and precipitation totals from the [CDS daily-statistics service](https://cds.climate.copernicus.eu/datasets/derived-era5-single-levels-daily-statistics). Configure credentials through [cdsapi's normal setup](https://cds.climate.copernicus.eu/how-to-api) and accept the dataset terms before downloading. Install its optional client separately:
 
 ```powershell
 python -m pip install "cdsapi>=0.7.7"
 python scripts/fetch_era5.py --start-date 2026-10-01 --end-date 2026-10-31 --output-dir downloads/cds-daily --dry-run
 ```
 
-Remove `--dry-run` to download. Dates are inclusive UTC days; omitting `--end-date` selects just the start date. Requests are grouped by calendar month and use hourly inputs for the daily statistics. Filenames identify the selected dates, variable, and statistic. Without `--output-dir`, files go in `era5_daily_<selected dates>` under the current directory. Existing ZIPs are skipped; failed or interrupted downloads leave no completed ZIP and can be retried. A dry run prints requests without loading credentials, contacting CDS, or writing files.
+Remove `--dry-run` to download. Dates are inclusive UTC days. Omitting `--end-date` selects just the start date. Requests are grouped by calendar month and use hourly inputs for the daily statistics. Filenames identify the selected dates, variable and statistic. Download-only mode defaults to `era5_daily_<selected dates>` under the current directory. Repeat a command to skip completed downloads and retry interrupted ones. A dry run prints requests without loading credentials, contacting CDS or writing files.
 
-This standalone helper produces daily NetCDF ZIPs. The NCAR commands above maintain the COG archive; the helper does not convert existing hourly COGs or publish an observation catalog.
+To publish a separate daily COG archive, install the project and the CDS client, then run:
+
+```powershell
+python scripts/fetch_era5.py --archive era5-daily --start-date 1979-01-01 --end-date 1979-01-31
+```
+
+The archive contains the daily minimum, mean and maximum of hourly 2 m temperature (°C) and precipitation rate (mm/h), plus daily total precipitation (mm). Each UTC day is labeled by the date it covers and indexed at the following midnight. Sum the precipitation totals for a period. Repeat the command to resume missing days or extend the dates. Use a separate directory from the NCAR archives.
+
+CDS can return a NetCDF directly or inside a ZIP. Add `--output-dir` to retain the responses or reuse a previous download. Otherwise staged responses are removed after their days are published. Keep the archive unchanged while reading it.
 
 ## Tests
 
