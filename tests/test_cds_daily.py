@@ -52,16 +52,20 @@ def _write_response(path: Path, key: str, units: str, value: float, *, zip_file:
         nc.unlink()
 
 
-def test_publish_and_resume_daily_weather(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("rate_key", ["mtpr", "avg_tprate"])
+def test_publish_and_resume_daily_weather(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rate_key: str,
+) -> None:
     """Check both CDS response formats and resume a failed second day without a new transfer.
 
     Args:
         tmp_path: New archive and private staging area.
         monkeypatch: Supply a local CDS response and interrupt the first publication batch.
+        rate_key: ERA5 short name or the NetCDF name returned by CDS for parameter 235055.
     """
     variables = {
         "2m_temperature": ("t2m", "K", 275.0),
-        "mean_total_precipitation_rate": ("mtpr", "kg m**-2 s**-1", 0.001),
+        "mean_total_precipitation_rate": (rate_key, "kg m**-2 s**-1", 0.001),
         "total_precipitation": ("tp", "m", 0.024),
     }
     calls = []

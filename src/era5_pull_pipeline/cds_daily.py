@@ -138,14 +138,16 @@ def publish_cds_days(
     """
     dates = [first + timedelta(days=i) for i in range((last - first).days + 1)]
     with _netcdf_file(download) as path, xr.open_dataset(path, engine="h5netcdf") as data:
-        if (product.key not in data or data[product.key].dims != ("valid_time", "latitude", "longitude")
-                or data[product.key].attrs.get("units") != product.source_units
+        # CDS writes ERA5 parameter 235055 (mtpr) as avg_tprate in daily NetCDF files.
+        key = "avg_tprate" if product.key == "mtpr" and "avg_tprate" in data else product.key
+        if (key not in data or data[key].dims != ("valid_time", "latitude", "longitude")
+                or data[key].attrs.get("units") != product.source_units
                 or not np.array_equal(data.latitude.values, GLOBAL_LATITUDES)
                 or not np.array_equal(data.longitude.values, GLOBAL_LONGITUDES)
                 or not np.array_equal(data.valid_time.values, np.asarray(dates, dtype="datetime64[ns]"))):
             raise ValueError(f"Unexpected ERA5 field, units, grid or UTC dates in {download.name}")
         # Read each compressed time chunk once. A request covers at most one month.
-        samples = data[product.key].values
+        samples = data[key].values
         history = data.attrs.get("history")
     grid = {"latitude_first": 90.0, "longitude_first": 0.0, "resolution": [0.25, 0.25]}
     (source,) = request["variable"]
