@@ -46,9 +46,10 @@ def iter_month_ranges(start: date, end: date) -> Iterator[tuple[date, date]]:
 def main(argv: Sequence[str] | None = None) -> int:
     """Download or preview monthly requests for daily ERA5 temperature and precipitation.
 
-    With --archive, resume by published variable and day. Without it, skip
-    completed downloads. Dry runs print all selected requests without loading
-    credentials, contacting CDS, or writing files.
+    With --archive, resume by published variable and day. Use --hourly-archive
+    with --work-dir to prefer existing hours, then NCAR, then CDS. Without
+    --archive, skip completed downloads. Dry runs list possible CDS requests
+    without reading local archives, loading credentials or contacting providers.
 
     Args:
         argv: Command-line arguments, or None to use process arguments.
@@ -58,7 +59,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     Raises:
         SystemExit: Arguments are invalid or the optional cdsapi is unavailable.
-        Exception: CDS and filesystem failures propagate without reporting the
+        Exception: Provider and filesystem failures propagate without reporting the
             affected download as completed.
     """
     parser = argparse.ArgumentParser(description=__doc__)
@@ -76,10 +77,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Publish seven daily weather variables to a separate, resumable COG archive.",
     )
     parser.add_argument(
+        "--hourly-archive", type=Path,
+        help="Read available hours from this NCAR archive before downloading missing data.",
+    )
+    parser.add_argument(
+        "--work-dir", type=Path,
+        help="Private staging directory for temporary NCAR hours when using --hourly-archive.",
+    )
+    parser.add_argument(
         "--dry-run", action="store_true",
         help="Print requests without downloading, loading credentials, or writing files.",
     )
     args = parser.parse_args(argv)
+    if (args.hourly_archive is None) != (args.work_dir is None) or (
+        args.hourly_archive is not None and args.archive is None
+    ):
+        parser.error("Use --hourly-archive and --work-dir together with --archive.")
     start: date = args.start_date
     end: date = args.end_date or start
     if end < start:
@@ -92,8 +105,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("Daily observations require the following UTC midnight.")
         output_dir = args.output_dir or args.archive / "staging" / "cds"
         if not args.dry_run:
+            if args.hourly_archive is not None:
+                from era5_pull_pipeline.daily_pipeline import fill_weather_month
+
+                hourly = args.hourly_archive.resolve(strict=True)
+                if any(path.resolve().is_relative_to(hourly) for path in (args.archive, output_dir, args.work_dir)):
+                    parser.error("Keep the output and staging directories outside the hourly archive.")
             with archive_session(args.archive, resolution="cds_daily") as db:
-                _fetch_days(start, end, output_dir, False, args.archive, db, args.output_dir is None)
+                for first, last in iter_month_ranges(start, end):
+                    if args.hourly_archive is not None:
+                        fill_weather_month(db, first, last, hourly, args.archive, args.work_dir)
+                    _fetch_days(first, last, output_dir, False, args.archive, db, args.output_dir is None)
             return 0
     else:
         output_dir = args.output_dir or Path(f"era5_daily_{selection}")

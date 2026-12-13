@@ -8,14 +8,16 @@ import math
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import tempfile
 
 import portalocker
 
 from era5_pull_pipeline.catalog import archive_session
+from era5_pull_pipeline.cds_daily import DAILY_FIELDS, DailyField, missing_daily_dates, publish_weather_grid
 from era5_pull_pipeline.daily import (
     INTERVAL_VARIABLES, aggregate_daily_session, completed_daily_days,
-    validate_daily_selection,
+    summarize_hourly_grids, validate_daily_selection, weather_hours,
 )
 from era5_pull_pipeline.pipeline import pull_range
 
@@ -71,6 +73,120 @@ def _open_hourly_scratch(work_dir: Path, archive: Path, first: date, last: date,
     if create and not scratch.exists():
         scratch.mkdir()
     return scratch
+
+
+def _remove_hourly_scratch(
+    work_dir: Path, archive: Path, first: date, last: date, variable: str,
+) -> None:
+    """Remove this writer's temporary hours after their daily outputs are durable.
+
+    Args:
+        work_dir: Resolved private work root held by the caller.
+        archive: Daily archive that owns this selection.
+        first: First UTC day of the selection.
+        last: Last UTC day of the selection.
+        variable: Selected hourly variable.
+
+    Raises:
+        ValueError: The directory or ownership record does not match the selection.
+        OSError: Removing the owned scratch directory fails.
+    """
+    scratch = _open_hourly_scratch(work_dir, archive, first, last, variable, create=False)
+    if scratch.exists():
+        shutil.rmtree(scratch)
+    (work_dir / f".{scratch.name}.owner.json").unlink(missing_ok=True)
+
+
+def fill_weather_month(
+    db: sqlite3.Connection, first: date, last: date, hourly_archive: Path, archive: Path,
+    work_dir: Path,
+) -> int:
+    """Fill missing daily weather grids from local hours and then from NCAR.
+
+    Select one variable at a time and publish only complete UTC days. The
+    calling daily weather writer can then use CDS for any remaining gaps.
+
+    Args:
+        db: Daily weather writer's catalog connection.
+        first: First requested UTC date of a single month.
+        last: Last included UTC date in the same month.
+        hourly_archive: Read-only archive of NCAR hourly COGs.
+        archive: Daily weather destination used by the caller.
+        work_dir: Separate private directory for one variable-month of missing hours.
+
+    Returns:
+        Number of newly published daily grids.
+
+    Raises:
+        ValueError: Input dates, archive layout or hourly metadata are invalid.
+        portalocker.exceptions.LockException: The work directory is busy.
+        Exception: NCAR acquisition, hourly reads or publication fails.
+    """
+    if first > last or (first.year, first.month) != (last.year, last.month):
+        raise ValueError("Select an ordered range within a single UTC month.")
+    hourly_archive, archive, work_dir = (p.expanduser().resolve() for p in (hourly_archive, archive, work_dir))
+    for left, right in ((hourly_archive, archive), (hourly_archive, work_dir), (archive, work_dir)):
+        if left.is_relative_to(right) or right.is_relative_to(left):
+            raise ValueError("Choose separate hourly, daily and private work directories.")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    published = 0
+    with portalocker.Lock(work_dir / ".daily-pull.lock", "a", timeout=0):
+        for short, variable in (("2t", "2_metre_temperature"), ("mtpr", "mean_total_precipitation_rate")):
+            pending: dict[date, list[tuple[str, DailyField]]] = {}
+            for (source, _), product in DAILY_FIELDS.items():
+                if (source == "2m_temperature") != (short == "2t"):
+                    continue
+                for day in missing_daily_dates(db, product, first, last):
+                    pending.setdefault(day, []).append((source, product))
+            if not pending:
+                _remove_hourly_scratch(work_dir, archive, first, last, short)
+                continue
+            offset = int(short == "mtpr")
+            ranges = {}
+            for day in sorted(pending):
+                start = int(datetime.combine(day, time.min, UTC).timestamp()) + offset * 3600
+                ranges[day] = range(start, start + 86400, 3600)
+            requested = {stamp for hours in ranges.values() for stamp in hours}
+            available = weather_hours(hourly_archive, variable, short, requested)
+            missing = requested.difference(available)
+            print(f"{first} to {last} {short}: {len(available)} local hours, "
+                  f"{len(missing)} missing hours.", flush=True)
+            scratch = _open_hourly_scratch(work_dir, archive, first, last, short, create=bool(missing))
+            if missing:
+                pull_range(
+                    datetime.fromtimestamp(min(missing), UTC).date(),
+                    datetime.fromtimestamp(max(missing), UTC).date(),
+                    (short,), scratch, selected_hours={(short, stamp) for stamp in missing},
+                )
+                available.update(weather_hours(scratch, variable, short, missing))
+            incomplete = False
+            for day, hours in ranges.items():
+                if any(stamp not in available for stamp in hours):
+                    incomplete = True
+                    continue
+                records = [available[stamp] for stamp in hours]
+                stats = summarize_hourly_grids(records, short, extrema=True)
+                assert stats.minimum is not None and stats.maximum is not None
+                local = [stamp for stamp in hours if stamp not in missing]
+                samples = {"min": stats.minimum, "max": stats.maximum, "avg": stats.total / 24}
+                for source, product in pending[day]:
+                    if product.step == "accum":
+                        values = stats.total * 3600
+                    else:
+                        values = samples[product.step] * product.scale + product.offset
+                    publish_weather_grid(db, archive, day, source, product, values, stats.grid, {
+                        "method": "utc_daily_precipitation_integral" if product.step == "accum"
+                        else f"utc_daily_{product.step}",
+                        "source_units": records[0][1]["units"], "local_hours": local,
+                        "scale": 3600 if product.step == "accum" else product.scale,
+                        "offset": product.offset, "observations": stats.observations,
+                        "providers": stats.providers,
+                    })
+                    published += 1
+                print(f"Published {len(pending[day])} grids for {short} on {day}.", flush=True)
+            if not incomplete:
+                _remove_hourly_scratch(work_dir, archive, first, last, short)
+    return published
 
 
 def pull_daily(
@@ -178,13 +294,7 @@ def pull_daily(
                     if result["incomplete"]:
                         print("Daily summary: " + ", ".join(f"{key}={value}" for key, value in summary.items()), flush=True)
                         return summary
-                if scratch.exists():
-                    # Recheck the exact owned, resolved target immediately before
-                    # recursive cleanup; never remove the user-supplied work root.
-                    scratch = _open_hourly_scratch(work_dir, archive, cursor, last,
-                                                   variable, create=False)
-                    shutil.rmtree(scratch)
-                (work_dir / f".{scratch.name}.owner.json").unlink(missing_ok=True)
+                _remove_hourly_scratch(work_dir, archive, cursor, last, variable)
             cursor = last + timedelta(days=1)
     print("Daily summary: " + ", ".join(f"{key}={value}" for key, value in summary.items()), flush=True)
     return summary

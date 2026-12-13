@@ -7,10 +7,11 @@ from pathlib import Path
 import shutil
 import sqlite3
 from tempfile import TemporaryDirectory
-from typing import Iterator
+from typing import Any, Iterator
 from zipfile import ZipFile, is_zipfile
 
 import numpy as np
+from numpy.typing import NDArray
 import xarray as xr
 
 from era5_pull_pipeline.catalog import prepare_observation, publish_observation
@@ -151,26 +152,47 @@ def publish_cds_days(
         history = data.attrs.get("history")
     grid = {"latitude_first": 90.0, "longitude_first": 0.0, "resolution": [0.25, 0.25]}
     (source,) = request["variable"]
+    for day, sample in zip(dates, samples, strict=True):
+        if day not in missing:
+            continue
+        values = sample.astype(np.float64) * product.scale + product.offset
+        publish_weather_grid(db, archive, day, source, product, values, grid, {
+            "dataset": dataset, "request": request, "source_units": product.source_units,
+            "scale": product.scale, "offset": product.offset, "history": history,
+        })
+
+
+def publish_weather_grid(
+    db: sqlite3.Connection, archive: Path, day: date, source: str, product: DailyField,
+    values: NDArray[np.float64], grid: dict[str, Any], derivation: dict[str, Any],
+) -> None:
+    """Publish one daily weather grid with the same units and time labels for every source.
+
+    Args:
+        db: Active writer for this daily weather archive.
+        archive: Destination directory.
+        day: UTC date covered by the samples.
+        source: Input variable name recorded with the observation.
+        product: Output field definition and daily statistic.
+        values: Grid already converted to the output units.
+        grid: Native resolution and first sample coordinates.
+        derivation: Source identities and operations used to calculate the grid.
+
+    Raises:
+        Exception: Staging, COG validation or durable publication fails.
+    """
+    start = int(datetime.combine(day, time.min, UTC).timestamp())
     attributes = {
         "name": product.title, "units": product.units, "source_variable": source,
         "step_type": product.step, "step_units": "s",
     }
-    for day, sample in zip(dates, samples, strict=True):
-        if day not in missing:
-            continue
-        start = int(datetime.combine(day, time.min, UTC).timestamp())
-        field = {
-            "variable": product.name, "source_variable": source, "source_file_id": None,
-            "valid_time": start + 86400, "reference_time": None,
-            "interval_start": start, "interval_end": start + 86400,
-            "start_step": None, "end_step": None, "step_units": "s", "step_type": product.step,
-            "derivation": {
-                "dataset": dataset, "request": request, "day": day.isoformat(),
-                "source_units": product.source_units, "scale": product.scale,
-                "offset": product.offset, "history": history,
-            },
-        }
-        values = sample.astype(np.float64) * product.scale + product.offset
-        identifier, staged = prepare_observation(db, archive, field, attributes)
-        report = write_observation_cog(values, field, attributes, grid, staged)
-        publish_observation(db, archive, identifier, report)
+    field = {
+        "variable": product.name, "source_variable": source, "source_file_id": None,
+        "valid_time": start + 86400, "reference_time": None,
+        "interval_start": start, "interval_end": start + 86400,
+        "start_step": None, "end_step": None, "step_units": "s", "step_type": product.step,
+        "derivation": {**derivation, "day": day.isoformat()},
+    }
+    identifier, staged = prepare_observation(db, archive, field, attributes)
+    report = write_observation_cog(values, field, attributes, grid, staged)
+    publish_observation(db, archive, identifier, report)
