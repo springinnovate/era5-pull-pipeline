@@ -283,6 +283,16 @@ The archive contains the daily minimum, mean and maximum of hourly 2 m temperatu
 
 CDS can return a NetCDF directly or inside a ZIP. Add `--output-dir` to retain the responses or reuse a previous download. Otherwise staged responses are removed after their days are published. Keep the archive unchanged while reading it.
 
+To reuse an existing hourly archive, specify the hourly source and a private work directory.
+
+```powershell
+python scripts/fetch_era5.py --archive era5-daily --hourly-archive archive-hourly --work-dir daily-work --start-date 2000-01-01 --end-date 2000-01-31
+```
+
+The hourly archive stays read-only. Use separate, non-overlapping directories for the hourly data, daily output and private work files. The producer skips published grids, reads available hours locally, and requests missing hours from NCAR. Only daily fields still missing after that step require CDS. A dry run lists the possible CDS requests without querying either archive or provider.
+
+Temperature uses the 24 samples from 00:00 through 23:00 UTC. Precipitation uses the 24 hourly rates ending at 01:00 through the following midnight. A missing cell in any hour stays missing in the daily result. Integrating rates locally can differ slightly from the separately encoded CDS daily total. The daily observation records how it was derived.
+
 ## Tests
 
 Install the optional test dependencies and run:

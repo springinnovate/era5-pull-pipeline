@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 import json
 from pathlib import Path, PurePath
@@ -13,6 +14,7 @@ from numpy.typing import NDArray
 import rasterio
 from rasterio.transform import Affine
 
+from era5_pull_pipeline import conversion
 from era5_pull_pipeline.catalog import archive_session, prepare_observation, publish_observation
 from era5_pull_pipeline.conversion import write_observation_cog
 
@@ -112,25 +114,89 @@ def _read_only_catalog_uri(path: PurePath) -> str:
     return uri + "?mode=ro"
 
 
-def _reduce_day(
-    rows: list[sqlite3.Row], short_name: str, archive: Path,
-) -> tuple[NDArray[np.float64], dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Reduce one complete day and describe its grid, units and provenance.
+def weather_hours(
+    archive: Path, variable: str, short_name: str, requested: set[int],
+) -> dict[int, tuple[Path, sqlite3.Row]]:
+    """Read available global weather observations from an hourly catalog without changing it.
 
     Args:
-        rows: Exactly 24 hourly public observations in UTC order.
-        short_name: Supported NCAR variable name.
-        archive: Resolved, read-only hourly archive root.
+        archive: Resolved root of an existing hourly archive.
+        variable: Public hourly variable identifier.
+        short_name: NCAR variable code used in the source metadata.
+        requested: Nonempty set of valid UTC hours in Unix seconds.
 
     Returns:
-        Float64 values, daily field, variable attributes, and COG writer grid.
+        Source root and observation for each available requested hour.
+
+    Raises:
+        ValueError: The archive, field, grid or source identity is incompatible.
+        sqlite3.Error: The catalog cannot be read.
+    """
+    catalog = _get_hourly_source_path(archive, "catalog.sqlite")
+    with closing(sqlite3.connect(_read_only_catalog_uri(catalog), uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        if db.execute("SELECT resolution FROM archive_config WHERE id=1").fetchone()[0] != "hourly":
+            raise ValueError("Choose an hourly weather source archive.")
+        rows = db.execute(
+            "SELECT * FROM observations WHERE variable=? AND valid_time BETWEEN ? AND ?",
+            (variable, min(requested), max(requested)),
+        )
+        selected = {}
+        west = float(np.min((conversion.GLOBAL_LONGITUDES + 180) % 360 - 180))
+        shape = (len(conversion.GLOBAL_LATITUDES), len(conversion.GLOBAL_LONGITUDES))
+        for row in rows:
+            stamp = row["valid_time"]
+            if stamp not in requested:
+                continue
+            if (row["source_variable"] != short_name or stamp in selected
+                    or (row["height"], row["width"]) != shape
+                    or json.loads(row["transform"]) != [west - 0.125, 0.25, 0, 90.125, 0, -0.25]
+                    or (short_name == "2t" and row["units"] != "K")):
+                raise ValueError(f"Unexpected hourly source, units or grid for {variable} at {stamp}.")
+            selected[stamp] = (archive, row)
+        return selected
+
+
+@dataclass(frozen=True)
+class HourlyStatistics:
+    """Statistics from all 24 hourly grids in their source units.
+
+    Attributes:
+        total: Sum of all samples with missing cells propagated.
+        minimum: Smallest hourly sample when requested.
+        maximum: Largest hourly sample when requested.
+        grid: Source cell centers and spacing for COG publication.
+        providers: Source files keyed by the original catalog identifier.
+        observations: Ordered hourly observation metadata.
+    """
+
+    total: NDArray[np.float64]
+    minimum: NDArray[np.float64] | None
+    maximum: NDArray[np.float64] | None
+    grid: dict[str, Any]
+    providers: dict[str, dict[str, Any]]
+    observations: list[dict[str, Any]]
+
+
+def summarize_hourly_grids(
+    hours: Sequence[tuple[Path, sqlite3.Row]], short_name: str, *, extrema: bool,
+) -> HourlyStatistics:
+    """Read each hour of a complete UTC day once and propagate missing cells.
+
+    Args:
+        hours: Exactly 24 resolved archive roots and public rows in UTC order.
+        short_name: Supported NCAR variable name.
+        extrema: Also compute the minimum and maximum over those same samples.
+
+    Returns:
+        Unscaled float64 statistics, grid and source provenance.
 
     Raises:
         ValueError: Hourly units, interval semantics, or grids are inconsistent
             or cannot be represented by the existing latitude/longitude writer.
         Exception: Raster and source-path errors propagate.
     """
-    first = rows[0]
+    first = hours[0][1]
     interval = short_name in INTERVAL_VARIABLES
     expected_type = "mean" if short_name == "mtpr" else "accumulation" if interval else "instant"
     transform = Affine.from_gdal(*json.loads(first["transform"]))
@@ -145,9 +211,11 @@ def _reduce_day(
     }:
         raise ValueError(f"Hourly radiation must use accumulated energy per area, found {unit!r}.")
     values = np.zeros((first["height"], first["width"]), dtype=np.float64)
+    low = np.full_like(values, np.inf) if extrema else None
+    high = np.full_like(values, -np.inf) if extrema else None
     providers: dict[str, dict[str, Any]] = {}
     inputs = []
-    for row in rows:
+    for archive, row in hours:
         valid = row["valid_time"]
         if (row["temporal_type"] != expected_type or row["interval_end"] != valid
                 or row["interval_start"] != valid - (3600 if interval else 0)):
@@ -159,12 +227,45 @@ def _reduce_day(
             if hourly.shape != values.shape:
                 raise ValueError(f"{row['path']}: hourly raster shape differs from its catalog grid.")
             values += hourly
+            if low is not None and high is not None:
+                np.minimum(low, hourly, out=low)
+                np.maximum(high, hourly, out=high)
         inputs.append({key: row[key] for key in (
             "variable", "valid_time", "path", "source_file_id", "reference_time", "interval_start", "interval_end",
         )})
         providers[row["source_file_id"]] = {key: row[key] for key in (
             "source_variable", "object_key", "etag", "last_modified", "retrieved_at",
         )}
+    grid = {
+        "resolution": [-transform.e, transform.a],
+        "latitude_first": transform.f + transform.e / 2,
+        "longitude_first": transform.c + transform.a / 2,
+    }
+    return HourlyStatistics(values, low, high, grid, providers, inputs)
+
+
+def _reduce_day(
+    rows: list[sqlite3.Row], short_name: str, archive: Path,
+) -> tuple[NDArray[np.float64], dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Produce the standard NCAR daily mean or total for one variable.
+
+    Args:
+        rows: Exactly 24 public observations in UTC order.
+        short_name: NCAR variable name used to select the reduction.
+        archive: Resolved read-only hourly archive.
+
+    Returns:
+        Converted values, daily field, attributes and COG writer grid.
+
+    Raises:
+        ValueError: The hourly observations have incompatible metadata.
+        Exception: Reading an input raster fails.
+    """
+    first = rows[0]
+    interval = short_name in INTERVAL_VARIABLES
+    unit = first["units"]
+    stats = summarize_hourly_grids([(archive, row) for row in rows], short_name, extrema=False)
+    values = stats.total
     if not interval:
         values /= 24
     elif short_name == "mtpr":
@@ -179,7 +280,7 @@ def _reduce_day(
         "step_type": "accum" if interval else "avg",
         "derivation": {
             "method": "utc_daily_precipitation_integral" if short_name == "mtpr" else "utc_daily_sum" if interval else "utc_daily_mean",
-            "providers": providers, "observations": inputs,
+            "providers": stats.providers, "observations": stats.observations,
         },
     }
     attributes = {
@@ -188,12 +289,7 @@ def _reduce_day(
         "source_variable": short_name,
         "step_type": field["step_type"], "step_units": "s",
     }
-    grid = {
-        "resolution": [-transform.e, transform.a],
-        "latitude_first": transform.f + transform.e / 2,
-        "longitude_first": transform.c + transform.a / 2,
-    }
-    return values, field, attributes, grid
+    return values, field, attributes, stats.grid
 
 
 def aggregate_daily_session(
